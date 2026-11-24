@@ -8,7 +8,7 @@ import sys
 import uuid
 import signal
 import subprocess
-from flask import Flask, jsonify, render_template_string
+from flask import Flask, jsonify, render_template_string, request
 from pymongo import MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from zoneinfo import ZoneInfo
@@ -331,7 +331,8 @@ def fetch_fastbull_client_sentiment():
         return None
 
 def record_chart_snapshot(symbols, current_session_label, current_date_str, ny_now):
-    """Computes combined session + daily deltas for trend charting."""
+    """Computes combined session + daily deltas for trend charting, for BOTH calculation views:
+    'all28' (every major pair) and 'usd7' (only the 7 USD pairs; USD = average of them)."""
     try:
         stored_baseline = load_db_document(baseline_collection)
         baseline_volumes = stored_baseline.get("volumes", {})
@@ -340,9 +341,12 @@ def record_chart_snapshot(symbols, current_session_label, current_date_str, ny_n
 
         majors = ["EUR", "GBP", "USD", "AUD", "NZD", "CAD", "CHF", "JPY"]
         tracked_assets = majors + ["GOLD"]
+        methods = ("all28", "usd7")
 
-        sess_long_delta, sess_short_delta = {a: 0.0 for a in tracked_assets}, {a: 0.0 for a in tracked_assets}
-        daily_long_delta, daily_short_delta = {a: 0.0 for a in tracked_assets}, {a: 0.0 for a in tracked_assets}
+        def zeros():
+            return {a: 0.0 for a in tracked_assets}
+        acc = {m: {"sl": zeros(), "ss": zeros(), "dl": zeros(), "ds": zeros()} for m in methods}
+        usd_pairs = 0
 
         for name, live in symbols.items():
             cleaned_name = clean_symbol_key(name)
@@ -356,35 +360,54 @@ def record_chart_snapshot(symbols, current_session_label, current_date_str, ny_n
             d_short = get_safe_volume(d_val, "shortVolume", "short", l_short)
 
             if cleaned_name == "xauusd":
-                sess_long_delta["GOLD"] = (l_long - b_long)
-                sess_short_delta["GOLD"] = (l_short - b_short)
-                daily_long_delta["GOLD"] = (l_long - d_long)
-                daily_short_delta["GOLD"] = (l_short - d_short)
+                for m in methods:
+                    a = acc[m]
+                    a["sl"]["GOLD"] = (l_long - b_long)
+                    a["ss"]["GOLD"] = (l_short - b_short)
+                    a["dl"]["GOLD"] = (l_long - d_long)
+                    a["ds"]["GOLD"] = (l_short - d_short)
                 continue
 
             if len(cleaned_name) != 6: continue
             base, quote = cleaned_name[0:3].upper(), cleaned_name[3:6].upper()
             if base in majors and quote in majors:
-                sess_long_delta[base] += (l_long - b_long); sess_short_delta[base] += (l_short - b_short)
-                sess_long_delta[quote] += (l_short - b_short); sess_short_delta[quote] += (l_long - b_long)
-                daily_long_delta[base] += (l_long - d_long); daily_short_delta[base] += (l_short - d_short)
-                daily_long_delta[quote] += (l_short - d_short); daily_short_delta[quote] += (l_long - d_long)
+                has_usd = "USD" in (base, quote)
+                if has_usd:
+                    usd_pairs += 1
+                for m in methods:
+                    if m == "usd7" and not has_usd:
+                        continue
+                    a = acc[m]
+                    a["sl"][base] += (l_long - b_long); a["ss"][base] += (l_short - b_short)
+                    a["sl"][quote] += (l_short - b_short); a["ss"][quote] += (l_long - b_long)
+                    a["dl"][base] += (l_long - d_long); a["ds"][base] += (l_short - d_short)
+                    a["dl"][quote] += (l_short - d_short); a["ds"][quote] += (l_long - d_long)
+
+        # usd7 view: USD is the AVERAGE over its pairs, so it is on the same scale as the single-pair currencies
+        if usd_pairs > 0:
+            for key in ("sl", "ss", "dl", "ds"):
+                acc["usd7"][key]["USD"] /= usd_pairs
 
         stored_chart = load_db_document(chart_history_collection, "chart_state_doc")
-        points = stored_chart.get("points", {}) if stored_chart.get("session") == current_session_label else {}
+        same_session = stored_chart.get("session") == current_session_label
+        points = stored_chart.get("points", {}) if same_session else {}
+        points_usd7 = stored_chart.get("points_usd7", {}) if same_session else {}
 
         timestamp = ny_now.strftime("%H:%M:%S")
-        for cur in tracked_assets:
-            net_shift = round(sess_long_delta[cur] - sess_short_delta[cur], 2)
-            d_net_shift = round(daily_long_delta[cur] - daily_short_delta[cur], 2)
-            combined_value = round(net_shift + d_net_shift, 2)
-            points.setdefault(cur, []).append({"t": timestamp, "v": combined_value})
-            points[cur] = points[cur][-600:]
+        for m, store in (("all28", points), ("usd7", points_usd7)):
+            a = acc[m]
+            for cur in tracked_assets:
+                net_shift = round(a["sl"][cur] - a["ss"][cur], 2)
+                d_net_shift = round(a["dl"][cur] - a["ds"][cur], 2)
+                combined_value = round(net_shift + d_net_shift, 2)
+                store.setdefault(cur, []).append({"t": timestamp, "v": combined_value})
+                store[cur] = store[cur][-600:]
 
         save_db_document(chart_history_collection, {
             "session": current_session_label,
             "session_date": current_date_str,
-            "points": points
+            "points": points,
+            "points_usd7": points_usd7
         }, "chart_state_doc")
     except Exception as e:
         print(f"Chart Snapshot Error: {str(e)}")
@@ -637,7 +660,8 @@ def ensure_background_engine_running():
 if not WORKER_MODE:
     start_background_scheduler()
 
-def process_sentiment_matrix():
+def process_sentiment_matrix(method="all28"):
+    """method: 'all28' = every major pair (default); 'usd7' = only the 7 USD pairs (USD = average of them)."""
     ny_now = get_ny_time()
     cached_data = load_db_document(cache_collection)
     live_pairs = {str(k): v for k, v in cached_data.get("live_pairs", {}).items()}
@@ -681,6 +705,8 @@ def process_sentiment_matrix():
         base, quote = cleaned_name[0:3].upper(), cleaned_name[3:6].upper()
 
         if base in majors and quote in majors:
+            if method == "usd7" and "USD" not in (base, quote):
+                continue
             if total_live > 0:
                 abs_long_pct_sum[base] += (l_long / total_live); abs_pair_counts[base] += 1
                 abs_long_pct_sum[quote] += (l_short / total_live); abs_pair_counts[quote] += 1
@@ -690,6 +716,12 @@ def process_sentiment_matrix():
 
             daily_long_delta[base] += (l_long - d_long); daily_short_delta[base] += (l_short - d_short)
             daily_long_delta[quote] += (l_short - d_short); daily_short_delta[quote] += (l_long - d_long)
+
+    if method == "usd7" and abs_pair_counts["USD"] > 0:
+        # USD = average of its pairs, keeping the delta scale comparable with the single-pair currencies
+        n_usd = abs_pair_counts["USD"]
+        for d in (sess_long_delta, sess_short_delta, daily_long_delta, daily_short_delta):
+            d["USD"] /= n_usd
 
     currency_scores, daily_currency_scores, combined_currency_scores, bias_output = {}, {}, {}, []
 
@@ -725,6 +757,7 @@ def process_sentiment_matrix():
         "combined_top_4_up": [x for x in sorted(list(combined_currency_scores.values()), key=lambda x: x['value'], reverse=True) if x['status'] == "UP"],
         "combined_bottom_4_down": [x for x in sorted(list(combined_currency_scores.values()), key=lambda x: x['value'], reverse=False) if x['status'] == "DOWN"],
         "absolute_bias": sorted(bias_output, key=lambda x: x['long_pct'], reverse=True),
+        "view": method,
         "ny_time": ny_now.strftime("%I:%M:%S %p"),
         "api_sync_time": cached_data.get("last_fetch_time", "Syncing..."),
         "active_session": get_current_session_details(ny_now)[0],
@@ -765,12 +798,23 @@ DASHBOARD_HTML = """
         .chart-box { background-color: #1f2937; border-radius: 8px; padding: 12px; }
         .chart-label { font-size: 13px; font-weight: 700; color: #e2e8f0; margin-bottom: 6px; }
         .chart-canvas-wrap { position: relative; height: 90px; }
+        .view-toggle { display: inline-flex; margin-top: 10px; border: 1px solid #334155; border-radius: 8px; overflow: hidden; }
+        .view-toggle a { padding: 6px 14px; font-size: 12px; font-weight: 700; color: #94a3b8; text-decoration: none; background: #111827; }
+        .view-toggle a.active { background: #78350f; color: #fef3c7; }
+        .view-note { font-size: 11px; color: #64748b; margin-top: 6px; max-width: 520px; }
     </style>
 </head>
 <body>
+    <script>(function(){try{var q=new URLSearchParams(location.search);if(!q.get('view')&&localStorage.getItem('fbView')==='usd7'){location.replace('/?view=usd7');}}catch(e){}})();</script>
     <div class="container">
         <div class="header">
-            <div><h1>FastBull Speculative Sentiment Matrix Terminal</h1><div style="font-size: 12px; color: #64748b;">Active Anchor: {{ data.baseline_set_at }}</div></div>
+            <div><h1>FastBull Speculative Sentiment Matrix Terminal</h1><div style="font-size: 12px; color: #64748b;">Active Anchor: {{ data.baseline_set_at }}</div>
+                <div class="view-toggle">
+                    <a href="/?view=all28" class="{{ 'active' if view == 'all28' else '' }}" onclick="try{localStorage.setItem('fbView','all28')}catch(e){}">All 28 pairs</a>
+                    <a href="/?view=usd7" class="{{ 'active' if view == 'usd7' else '' }}" onclick="try{localStorage.setItem('fbView','usd7')}catch(e){}">USD pairs only (7)</a>
+                </div>
+                {% if view == 'usd7' %}<div class="view-note">Each currency uses only its own USD pair (USDCAD, USDCHF, USDJPY reversed); USD is the average of all 7. Trend charts for this view start building from the first update after deployment.</div>{% endif %}
+            </div>
             <div style="text-align: right; font-size: 12px; color: #64748b;">Sync: {{ data.api_sync_time }}<br>NY Time: {{ data.ny_time }}</div>
         </div>
         
@@ -816,7 +860,7 @@ DASHBOARD_HTML = """
         </div>
 
         <div class="panel" style="margin-top: 25px;">
-            <h2>Session Sentiment Trend (Daily + Session Combined, resets each new session)</h2>
+            <h2>Session Sentiment Trend (Daily + Session Combined, resets each new session) &middot; {{ 'USD pairs only' if view == 'usd7' else 'All 28 pairs' }}</h2>
             <div class="chart-grid">
                 {% for cur in ['EUR','GBP','USD','AUD','NZD','CAD','CHF','JPY','GOLD'] %}
                 <div class="chart-box">
@@ -904,8 +948,10 @@ DASHBOARD_HTML = """
 @app.route('/')
 def index():
     try:
-        chart_data = load_db_document(chart_history_collection, "chart_state_doc").get("points", {})
-        return render_template_string(DASHBOARD_HTML, data=process_sentiment_matrix(), chart_history=chart_data)
+        view = "usd7" if request.args.get("view") == "usd7" else "all28"
+        chart_doc = load_db_document(chart_history_collection, "chart_state_doc")
+        chart_data = chart_doc.get("points_usd7" if view == "usd7" else "points", {})
+        return render_template_string(DASHBOARD_HTML, data=process_sentiment_matrix(view), chart_history=chart_data, view=view)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
