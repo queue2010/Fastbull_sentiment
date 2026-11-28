@@ -8,6 +8,7 @@ import sys
 import uuid
 import signal
 import subprocess
+from urllib.parse import urlparse, parse_qs
 from flask import Flask, jsonify, render_template_string
 from pymongo import MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -39,6 +40,9 @@ lock_collection = db["scheduler_lock"]
 
 # Single source of truth for where every data point (live data AND baselines) comes from.
 FASTBULL_URL = "https://www.fastbull.com/speculative-sentiment?textType=1&id=1"
+# FastBull's data call returns ALL brokers in one response; this is the one this dashboard uses (id=1 -> XM).
+BROKER_ID = int(parse_qs(urlparse(FASTBULL_URL).query).get("id", ["-1"])[0])
+USD_PAIRS = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY")
 
 # --- SCRAPE SCHEDULING CONFIG ---
 WORKER_MODE = "--scrape-worker" in sys.argv   # child process that only runs the browser scrape
@@ -144,58 +148,182 @@ BLOCKED_URL_PARTS = (
 
 SENSITIVE_HEADER_HINTS = ("cookie", "authorization", "token")
 
-def extract_pairs_from_json(node, out):
-    """
-    Walks ANY JSON structure and picks every object that names a known symbol and carries
-    long/short numbers. Safe by design: values are accepted only when long+short ~ 100
-    (or ~ 1 for fractions), or when the field is one of the legacy long-only percentage names.
-    """
-    if isinstance(node, list):
-        for x in node:
-            extract_pairs_from_json(x, out)
-        return
-    if not isinstance(node, dict):
-        return
+def _num(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v.strip().rstrip("%"))
+        except ValueError:
+            return None
+    return None
 
-    sym_found = None
-    for v in node.values():
-        if isinstance(v, str):
-            cleaned = clean_symbol_key(v)
-            for sym in FASTBULL_SYMBOLS:
-                if clean_symbol_key(sym) == cleaned:
-                    sym_found = sym
-                    break
-        if sym_found:
-            break
+def _to_int(v):
+    if isinstance(v, bool):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
 
-    if sym_found:
-        long_v = short_v = None
-        long_key = ""
-        for k, v in node.items():
-            if isinstance(v, bool) or not isinstance(v, (int, float, str)):
-                continue
+def expand_nested_json(node, depth=0):
+    """FastBull wraps its payload as a JSON *string* (field 'bodyMessage'); decode such strings recursively."""
+    if depth > 5:
+        return node
+    if isinstance(node, str):
+        if len(node) > 1 and node[0] in "{[" and len(node) < 3000000:
             try:
-                num = float(v)
-            except (TypeError, ValueError):
+                return expand_nested_json(json.loads(node), depth + 1)
+            except ValueError:
+                return node
+        return node
+    if isinstance(node, list):
+        return [expand_nested_json(x, depth) for x in node]
+    if isinstance(node, dict):
+        return {k: expand_nested_json(v, depth) for k, v in node.items()}
+    return node
+
+def extract_broker_pairs(root, broker_id):
+    """
+    Finds the long/short split of ONE broker (broker_id) for every pair in FastBull's multi-broker payload.
+    Context (brokerId / pairId / symbol) is inherited from parent objects; pair ids are resolved through
+    the payload's own pair list. Values are accepted only when long+short ~ 100 (or ~ 1 for fractions),
+    so a wrong field can never be mistaken for a percentage.
+    Returns (found_dict, broker_name_in_payload).
+    """
+    pair_map, broker_map = {}, {}
+
+    def prepass(n):
+        if isinstance(n, dict):
+            pid, sym = _to_int(n.get("pairId")), n.get("symbol") or n.get("pairName")
+            if pid is not None and isinstance(sym, str):
+                pair_map[pid] = sym
+            bid, bname = _to_int(n.get("brokerId")), n.get("brokerName")
+            if bid is not None and isinstance(bname, str):
+                broker_map[bid] = bname
+            for v in n.values():
+                prepass(v)
+        elif isinstance(n, list):
+            for v in n:
+                prepass(v)
+    prepass(root)
+
+    def long_short(d):
+        longs, shorts = [], []
+        for k, v in d.items():
+            if isinstance(v, (list, dict)):
+                continue
+            x = _num(v)
+            if x is None:
                 continue
             kl = k.lower()
-            if long_v is None and any(h in kl for h in ("long", "buy", "bull")):
-                long_v, long_key = num, kl
-            elif short_v is None and any(h in kl for h in ("short", "sell", "bear")):
-                short_v = num
-        if long_v is not None and short_v is not None:
-            total = long_v + short_v
-            if abs(total - 1.0) < 0.02:
-                long_v, short_v, total = long_v * 100, short_v * 100, total * 100
-            if abs(total - 100.0) <= 1.5 and 0 <= long_v <= 100:
-                out[sym_found.upper()] = {"long": round(long_v, 1), "short": round(100.0 - long_v, 1)}
-        elif long_v is not None and short_v is None and long_key in ("longrate", "longpercentage", "longratio") and 0 <= long_v <= 100:
-            out[sym_found.upper()] = {"long": round(long_v, 1), "short": round(100.0 - long_v, 1)}
-        return
+            if any(h in kl for h in ("long", "buy", "bull")):
+                longs.append(x)
+            elif any(h in kl for h in ("short", "sell", "bear")):
+                shorts.append(x)
+        for lv in longs:
+            for sv in shorts:
+                total = lv + sv
+                if abs(total - 1.0) < 0.02:
+                    lv, sv, total = lv * 100, sv * 100, total * 100
+                if abs(total - 100.0) <= 1.5 and 0 <= lv <= 100:
+                    return lv
+        return None
 
-    for v in node.values():
-        if isinstance(v, (list, dict)):
-            extract_pairs_from_json(v, out)
+    def stamp(d):
+        for k, v in d.items():
+            kl = k.lower()
+            if ("time" in kl or "date" in kl) and not isinstance(v, (list, dict)):
+                x = _num(v)
+                if x is not None:
+                    return x
+        return 0.0
+
+    best = {}
+
+    def walk(n, ctx):
+        if isinstance(n, list):
+            for x in n:
+                walk(x, ctx)
+            return
+        if not isinstance(n, dict):
+            return
+        c = dict(ctx)
+        bid = _to_int(n.get("brokerId"))
+        if bid is not None:
+            c["broker"] = bid
+        pid = _to_int(n.get("pairId"))
+        if pid is not None:
+            c["pair"] = pid
+            c.pop("sym", None)
+        sym_v = n.get("symbol") or n.get("pairName")
+        if isinstance(sym_v, str):
+            c["sym"] = sym_v
+        if c.get("broker") == broker_id:
+            long_pct = long_short(n)
+            if long_pct is not None:
+                name = c.get("sym") or pair_map.get(c.get("pair"))
+                if name:
+                    cleaned = clean_symbol_key(name)
+                    for known in FASTBULL_SYMBOLS:
+                        if clean_symbol_key(known) == cleaned:
+                            ts = stamp(n)
+                            prev = best.get(known.upper())
+                            if prev is None or ts >= prev[0]:
+                                best[known.upper()] = (ts, long_pct)
+                            break
+        for v in n.values():
+            if isinstance(v, (list, dict)):
+                walk(v, c)
+
+    walk(root, {})
+    found = {sym: {"long": round(lp, 1), "short": round(100.0 - lp, 1)} for sym, (ts, lp) in best.items()}
+    return found, broker_map.get(broker_id)
+
+def enough_symbols(d):
+    """Success = every USD pair present (all this dashboard needs) or a full set of 15+ symbols."""
+    return len(d) >= 15 or all(p in d for p in USD_PAIRS)
+
+def describe_structure(root, broker_id):
+    """A few short lines describing the payload layout (two levels deep), so an unexpected format
+    can be diagnosed from /health."""
+    lines = []
+
+    def describe(node, label, depth):
+        if not isinstance(node, dict):
+            return
+        lines.append(f"{label} keys: " + ", ".join(str(k) for k in list(node.keys())[:14]))
+        for k, v in list(node.items())[:10]:
+            if isinstance(v, list):
+                first = json.dumps(v[0])[:150] if v else None
+                lines.append(f"{label}.{k}: list[{len(v)}] first={first}")
+            elif isinstance(v, dict) and depth < 2:
+                describe(v, f"{label}.{k}", depth + 1)
+
+    describe(root, "root", 1)
+
+    def find(n):
+        if isinstance(n, dict):
+            if _to_int(n.get("brokerId")) == broker_id and any(
+                    (not isinstance(v, (dict, list))) and _num(v) is not None and k.lower() != "brokerid"
+                    for k, v in n.items()):
+                return n
+            for v in n.values():
+                r = find(v)
+                if r is not None:
+                    return r
+        elif isinstance(n, list):
+            for v in n:
+                r = find(v)
+                if r is not None:
+                    return r
+        return None
+
+    sample = find(root)
+    lines.append("broker sample: " + (json.dumps(sample)[:220] if sample else "none found"))
+    return [l[:225] for l in lines]
 
 def fetch_fastbull_client_sentiment():
     """
@@ -237,34 +365,21 @@ def fetch_fastbull_client_sentiment():
 
             body = response.text()
 
+            data = expand_nested_json(json.loads(body))
+            found, broker_name = extract_broker_pairs(data, BROKER_ID)
+
             if response.url not in logged_api:
                 logged_api.add(response.url)
-                req = response.request
-                try:
-                    hdrs = {k: ("<redacted>" if any(h in k.lower() for h in SENSITIVE_HEADER_HINTS) else str(v)[:70])
-                            for k, v in req.headers.items()}
-                except Exception:
-                    hdrs = {}
-                try:
-                    post = (req.post_data or "")[:250]
-                except Exception:
-                    post = "<binary>"
-                wlog(f"API request: {req.method} {response.url[:250]}")
-                log_chunks("API request headers", json.dumps(hdrs), max_chunks=2)
-                wlog(f"API request post_data: {post}")
-                wlog(f"API response: status={response.status} content-type={ctype} length={len(body)}")
-                log_chunks("API body preview", body, max_chunks=3)
+                wlog(f"API request: {response.request.method} {response.url[:200]}")
+                wlog(f"API response: status={response.status} length={len(body)}")
+                wlog(f"broker {BROKER_ID} in payload: {broker_name}; symbols found: {len(found)}")
+                if not found:
+                    for line in describe_structure(data, BROKER_ID):
+                        wlog(f"API structure: {line}")
 
-            data = json.loads(body)
-            found = {}
-            extract_pairs_from_json(data, found)
             if found:
                 extracted_api_data.update(found)
-                wlog(f"API parsed: {len(found)} symbols (total {len(extracted_api_data)})")
-            elif "unparsed" not in logged_api:
-                logged_api.add("unparsed")
-                keys = list(data.keys())[:12] if isinstance(data, dict) else type(data).__name__
-                wlog(f"API JSON parsed but no symbol/long/short pairs recognised; top-level: {keys}")
+                wlog(f"API parsed: {len(found)} symbols for broker {BROKER_ID} (total {len(extracted_api_data)})")
         except Exception as e:
             wlog(f"API handler error: {str(e).splitlines()[0][:120]}")
 
@@ -310,7 +425,7 @@ def fetch_fastbull_client_sentiment():
                 while time.time() < deadline:
                     page.wait_for_timeout(1000)
 
-                    if len(extracted_api_data) >= 15:
+                    if enough_symbols(extracted_api_data):
                         wlog(f"Network intercept success: {len(extracted_api_data)} symbols from API")
                         return dict(extracted_api_data)
 
@@ -320,9 +435,11 @@ def fetch_fastbull_client_sentiment():
                         try:
                             texts.append(page.inner_text("body", timeout=3000))
                         except Exception as e:
-                            wlog(f"no page body yet: {str(e).splitlines()[0][:80]}")
+                            if not net.get("dom_logged"):
+                                net["dom_logged"] = True
+                                wlog(f"no page body yet (logged once): {str(e).splitlines()[0][:80]}")
                         merged = {**parse_sentiment_text("\n".join(texts)), **extracted_api_data}
-                        if len(merged) >= 15:
+                        if enough_symbols(merged):
                             wlog(f"DOM fallback success: {len(merged)} symbols")
                             return merged
 
@@ -443,14 +560,14 @@ def run_scrape_subprocess():
             partial, _ = proc.communicate(timeout=5)
         except Exception:
             pass
-        tail = [l[:300] for l in (partial or "").splitlines()[-25:]]
+        tail = [l[:300] for l in (partial or "").splitlines()[-40:]]
         print(f"FastBull scrape exceeded {SCRAPE_TIMEOUT_SEC}s -- browser killed. Last worker output: {tail}")
         set_status(last_worker_returncode="timeout", last_worker_output_tail=tail)
         return None
 
     lines = (out or "").splitlines()
     set_status(last_worker_returncode=proc.returncode,
-               last_worker_output_tail=[l[:300] for l in lines[-25:]])
+               last_worker_output_tail=[l[:300] for l in lines[-40:]])
     result = None
     for line in lines:
         if line.startswith(RESULT_MARKER):
