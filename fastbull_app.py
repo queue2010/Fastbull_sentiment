@@ -291,7 +291,16 @@ def extract_ratio_map(root, info=None):
                                 break
                     if lp is not None:
                         records.append((sym, lp, explicit, path, tagged, v))
-                elif not isinstance(v, list):
+                elif isinstance(v, (list, tuple)):
+                    nums = [_num(x) for x in v] if len(v) == 2 else []
+                    if len(nums) == 2 and None not in nums:
+                        lv, sv = nums
+                        tot = lv + sv
+                        if abs(tot - 1.0) < 0.02:
+                            lv, tot = lv * 100, tot * 100
+                        if abs(tot - 100.0) <= 1.5 and 0 <= lv <= 100:
+                            records.append((sym, lv, False, path, False, v))
+                else:
                     x = _num(v)
                     if x is not None and 0 <= x <= 100:
                         records.append((sym, x, False, path, False, v))
@@ -309,9 +318,13 @@ def extract_ratio_map(root, info=None):
 
     walk(root, ())
 
-    pool = [r for r in records if r[4] or any(is_xm(p) for p in r[3])]
-    mode = "xm-tagged"
-    if not pool:
+    structural = [r for r in records if any(is_xm(p) for p in r[3])]      # e.g. brokers/xm/<pairs>
+    tagged = [r for r in records if r[4]]                                  # e.g. pairs/<pair>/{..., "xm": n}
+    if structural:
+        pool, mode = structural, "xm-broker-table"
+    elif tagged:
+        pool, mode = tagged, "xm-tagged"
+    else:
         pool, mode = records, "single-group"
 
     # The page's data also carries stray example/historical entries (e.g. its sentiment-signal illustration).
@@ -352,6 +365,34 @@ def extract_ratio_map(root, info=None):
         })
     return out, assumed
 
+def leaf_samples(root):
+    """Short samples of the XM broker table and of the per-pair view, for diagnosing an unexpected layout."""
+    import re as _re
+    lines = []
+
+    def is_xm(t):
+        return bool(_re.search(r"(^|[^a-z])xm($|[^a-z])", str(t).lower()))
+
+    def show(label, node):
+        if isinstance(node, dict):
+            items = list(node.items())[:2]
+            lines.append(f"{label}: " + json.dumps(dict(items))[:200])
+        else:
+            lines.append(f"{label}: " + json.dumps(node)[:200])
+
+    if isinstance(root, dict):
+        brokers = root.get("brokers")
+        if isinstance(brokers, dict):
+            for k, v in brokers.items():
+                if is_xm(k):
+                    show("leaf brokers/" + str(k) + " (first 2)", v)
+                    if isinstance(v, dict):
+                        lines.append("leaf brokers/xm has pairs: " + ", ".join(str(x) for x in list(v.keys())[:30]))
+        pairs = root.get("pairs")
+        if isinstance(pairs, dict):
+            show("leaf pairs (first 2)", pairs)
+    return [l[:225] for l in lines]
+
 def fetch_fxssi_sentiment():
     """
     Main data source: FXSSI current ratio for the XM broker (runs inside the --scrape-worker process).
@@ -390,6 +431,10 @@ def fetch_fxssi_sentiment():
                 collected.update(found)
                 flags["assumed"] = flags["assumed"] or assumed
                 flags["mode"] = info.get("mode")
+            if not all(p_ in collected for p_ in USD_PAIRS) and logged_struct["n"] < 3:
+                logged_struct["n"] += 1
+                for line in leaf_samples(data):
+                    wlog(line)
             elif logged_struct["n"] < 2:
                 logged_struct["n"] += 1
                 for line in describe_structure(data, -999)[:7]:
