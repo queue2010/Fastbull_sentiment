@@ -39,6 +39,10 @@ lock_collection = db["scheduler_lock"]
 
 # Single source of truth for where every data point (live data AND baselines) comes from.
 SOURCE_URL = "https://fxssi.com/tools/current-ratio?filter=xm"
+# The FXSSI page also carries illustrative / historical percentages (e.g. in its sentiment-signal illustration).
+# Only the page's own live data call is used. Reading the visible page text is a last resort that cannot tell
+# live numbers from illustrations, so it is OFF unless ENABLE_DOM_FALLBACK=1 is set.
+ENABLE_DOM_FALLBACK = os.environ.get("ENABLE_DOM_FALLBACK", "").strip() == "1"
 USD_PAIRS = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY")
 
 # --- SCRAPE SCHEDULING CONFIG ---
@@ -138,6 +142,7 @@ def parse_sentiment_text(text):
     return results
 
 BLOCKED_URL_PARTS = (
+    "fx-sentiment-signal",   # FXSSI illustration image: never loaded, never read
     "doubleclick", "googlesyndication", "google-analytics", "googletagmanager", "googleadservices",
     "adservice", "facebook.net", "facebook.com/tr", "hotjar", "clarity.ms", "taboola", "outbrain",
     "criteo", "adsystem", "amazon-adsystem", "scorecardresearch", "rumt-us.com",
@@ -247,22 +252,29 @@ def _long_pct_from_fields(d):
         return longs[0], False
     return None, False
 
-def extract_ratio_map(root):
+def extract_ratio_map(root, info=None):
     """
     Generic reader for FXSSI-style payloads. Understands: {PAIR: {long, short}}, {PAIR: number},
-    {PAIR: {..., 'xm': number}} and lists of objects that name their pair. Returns ({SYMBOL: long_pct}, assumed)
-    where assumed=True means at least one value was not explicitly labelled long AND short.
+    {PAIR: {..., 'xm': number}} and lists of objects that name their pair.
+    BROKER SAFETY: the payload may hold several brokers (XM, Average, ...). Values found under a key/field that
+    names XM are preferred; if nothing is tagged XM and the values come from more than one place, the reading is
+    refused ("ambiguous") instead of guessing. Returns ({SYMBOL: long_pct}, assumed); `info` (a dict) is filled
+    with how the values were chosen: mode, path and a sample.
     """
-    out, assumed = {}, [False]
+    import re as _re
+    records = []   # (symbol, long_pct, explicit, path, xm_tagged, raw)
     known = {clean_symbol_key(k): k.upper() for k in FASTBULL_SYMBOLS}
 
     def resolve(name):
         return known.get(clean_symbol_key(name)) if isinstance(name, str) else None
 
-    def walk(n):
+    def is_xm(text):
+        return bool(_re.search(r"(^|[^a-z])xm($|[^a-z])", str(text).lower()))
+
+    def walk(n, path):
         if isinstance(n, list):
             for x in n:
-                walk(x)
+                walk(x, path)
         elif isinstance(n, dict):
             for k, v in n.items():
                 sym = resolve(k)
@@ -270,39 +282,75 @@ def extract_ratio_map(root):
                     continue
                 if isinstance(v, dict):
                     lp, explicit = _long_pct_from_fields(v)
+                    tagged = False
                     if lp is None:
                         for kk, vv in v.items():
                             x = _num(vv) if not isinstance(vv, (dict, list)) else None
-                            if x is not None and "xm" in str(kk).lower() and 0 <= x <= 100:
-                                lp, explicit = x, False
+                            if x is not None and is_xm(kk) and 0 <= x <= 100:
+                                lp, explicit, tagged = x, False, True
                                 break
                     if lp is not None:
-                        out[sym] = lp
-                        assumed[0] = assumed[0] or not explicit
+                        records.append((sym, lp, explicit, path, tagged, v))
                 elif not isinstance(v, list):
                     x = _num(v)
                     if x is not None and 0 <= x <= 100:
-                        out[sym] = x
-                        assumed[0] = True
+                        records.append((sym, x, False, path, False, v))
             for k, v in n.items():
                 if isinstance(v, str):
                     sym = resolve(v)
                     if sym:
                         lp, explicit = _long_pct_from_fields(n)
                         if lp is not None:
-                            out[sym] = lp
-                            assumed[0] = assumed[0] or not explicit
-            for v in n.values():
+                            tagged = any(is_xm(x) for x in n.values() if isinstance(x, str) and x is not v)
+                            records.append((sym, lp, explicit, path, tagged, n))
+            for k, v in n.items():
                 if isinstance(v, (dict, list)):
-                    walk(v)
+                    walk(v, path + (str(k),))
 
-    walk(root)
+    walk(root, ())
+
+    pool = [r for r in records if r[4] or any(is_xm(p) for p in r[3])]
+    mode = "xm-tagged"
+    if not pool:
+        pool, mode = records, "single-group"
+
+    # The page's data also carries stray example/historical entries (e.g. its sentiment-signal illustration).
+    # The real table is the place holding by far the most pairs; entries from anywhere else are ignored.
+    by_path = {}
+    for r in pool:
+        by_path.setdefault(r[3], set()).add(r[0])
+    chosen = pool
+    if len(by_path) > 1:
+        ranked = sorted(by_path.items(), key=lambda kv: len(kv[1]), reverse=True)
+        top_path, top_syms = ranked[0]
+        second = len(ranked[1][1])
+        if len(top_syms) >= 7 and len(top_syms) >= 3 * second:
+            chosen = [r for r in pool if r[3] == top_path]
+            mode += f" (main table: {len(top_syms)} pairs)"
+        else:
+            labels = ["/".join(g) or "(root)" for g, _ in ranked[:4]]
+            chosen, mode = [], f"ambiguous: {len(by_path)} places hold pairs, none clearly the main table: {labels}"
+
+    ignored = [r for r in records if not any(r is c for c in chosen)] if chosen else []
+    out, assumed, samples = {}, False, {}
+    for sym, lp, explicit, path, tagged, raw in chosen:
+        out[sym] = lp
+        assumed = assumed or not explicit
+        if sym in ("EURUSD", "USDJPY"):
+            samples[sym] = ("/".join(path) or "(root)", json.dumps(raw)[:140])
     # lone unlabelled numbers that are tiny look like prices / fractions, not percentages
-    if assumed[0] and out:
+    if assumed and out:
         vals = sorted(out.values())
         if vals[len(vals) // 2] < 5:
-            return {}, True
-    return out, assumed[0]
+            out, mode = {}, "rejected: values look like prices"
+    if info is not None:
+        info.update({
+            "mode": mode,
+            "samples": samples,
+            "ignored": ([f"{r[0]}={r[1]} from [{'/'.join(r[3]) or '(root)'}]" for r in ignored[:5]]
+                        + ([f"... {len(ignored)} in total"] if len(ignored) > 5 else []))
+        })
+    return out, assumed
 
 def fetch_fxssi_sentiment():
     """
@@ -329,13 +377,19 @@ def fetch_fxssi_sentiment():
             if len(body) > 3000000:
                 return
             data = expand_nested_json(json.loads(body))
-            found, assumed = extract_ratio_map(data)
+            info = {}
+            found, assumed = extract_ratio_map(data, info)
             if len(seen_urls) < 6:
                 seen_urls.append(response.url[:150])
-                wlog(f"JSON call: {response.url[:170]} -> {len(found)} pairs (assumed={assumed})")
+                wlog(f"JSON call: {response.url[:170]} -> {len(found)} pairs (assumed={assumed}); read mode: {info.get('mode')}")
+                for sym_, (spath_, sraw_) in (info.get("samples") or {}).items():
+                    wlog(f"{sym_} read from [{spath_}]: {sraw_}")
+                if info.get("ignored"):
+                    wlog(f"ignored readings (not part of the main table): {info['ignored']}")
             if found:
                 collected.update(found)
                 flags["assumed"] = flags["assumed"] or assumed
+                flags["mode"] = info.get("mode")
             elif logged_struct["n"] < 2:
                 logged_struct["n"] += 1
                 for line in describe_structure(data, -999)[:7]:
@@ -357,7 +411,7 @@ def fetch_fxssi_sentiment():
 
     def as_result():
         syms = {k: {"long": round(v, 1), "short": round(100.0 - v, 1)} for k, v in collected.items()}
-        return {"symbols": syms, "assumed": flags["assumed"], "via": flags["via"]}
+        return {"symbols": syms, "assumed": flags["assumed"], "via": flags["via"], "mode": flags.get("mode")}
 
     try:
         with sync_playwright() as p:
@@ -366,7 +420,7 @@ def fetch_fxssi_sentiment():
                 headless=True,
                 args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--no-zygote",
                       "--disable-extensions", "--disable-background-networking", "--mute-audio"])
-            wlog("browser launched")
+            wlog(f"browser launched (page-text fallback: {'ON' if ENABLE_DOM_FALLBACK else 'off'}; data taken from the live data call only)")
             try:
                 page = browser.new_page(
                     user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
@@ -384,7 +438,7 @@ def fetch_fxssi_sentiment():
                     if all(p_ in collected for p_ in USD_PAIRS):
                         wlog(f"success via API: {len(collected)} pairs (orientation assumed={flags['assumed']})")
                         return as_result()
-                    if time.time() - t0 > 15:
+                    if ENABLE_DOM_FALLBACK and time.time() - t0 > 15:
                         try:
                             text = page.inner_text("body", timeout=3000)
                             dom = parse_sentiment_text(text)
@@ -552,7 +606,8 @@ def execute_scrape_cycle():
         result = run_scrape_subprocess()
         symbols = (result or {}).get("symbols") or None
         if result:
-            set_status(last_reading_via=result.get("via"), orientation_assumed=result.get("assumed"))
+            set_status(last_reading_via=result.get("via"), orientation_assumed=result.get("assumed"),
+                       reading_mode=result.get("mode"))
         if symbols and not all(p in symbols for p in USD_PAIRS):
             print("Incomplete reading (a USD pair is missing) -- discarded.")
             symbols = None
