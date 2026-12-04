@@ -39,7 +39,7 @@ chart_history_collection = db["session_chart_history"]
 lock_collection = db["scheduler_lock"]
 
 # Single source of truth for where every data point (live data AND baselines) comes from.
-FASTBULL_URL = "https://fxssi.com/tools/current-ratio?filter=xm"
+FASTBULL_URL = "https://www.fastbull.com/speculative-sentiment?textType=1&id=1"
 # FastBull's data call returns ALL brokers in one response; this is the one this dashboard uses (id=1 -> XM).
 BROKER_ID = int(parse_qs(urlparse(FASTBULL_URL).query).get("id", ["-1"])[0])
 USD_PAIRS = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY")
