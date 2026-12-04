@@ -8,7 +8,6 @@ import sys
 import uuid
 import signal
 import subprocess
-from urllib.parse import urlparse, parse_qs
 from flask import Flask, jsonify, render_template_string
 from pymongo import MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -39,9 +38,7 @@ chart_history_collection = db["session_chart_history"]
 lock_collection = db["scheduler_lock"]
 
 # Single source of truth for where every data point (live data AND baselines) comes from.
-FASTBULL_URL = "https://www.fastbull.com/speculative-sentiment?textType=1&id=1"
-# FastBull's data call returns ALL brokers in one response; this is the one this dashboard uses (id=1 -> XM).
-BROKER_ID = int(parse_qs(urlparse(FASTBULL_URL).query).get("id", ["-1"])[0])
+SOURCE_URL = "https://fxssi.com/tools/current-ratio?filter=xm"
 USD_PAIRS = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY")
 
 # --- SCRAPE SCHEDULING CONFIG ---
@@ -185,107 +182,6 @@ def expand_nested_json(node, depth=0):
         return {k: expand_nested_json(v, depth) for k, v in node.items()}
     return node
 
-def extract_broker_pairs(root, broker_id):
-    """
-    Finds the long/short split of ONE broker (broker_id) for every pair in FastBull's multi-broker payload.
-    Context (brokerId / pairId / symbol) is inherited from parent objects; pair ids are resolved through
-    the payload's own pair list. Values are accepted only when long+short ~ 100 (or ~ 1 for fractions),
-    so a wrong field can never be mistaken for a percentage.
-    Returns (found_dict, broker_name_in_payload).
-    """
-    pair_map, broker_map = {}, {}
-
-    def prepass(n):
-        if isinstance(n, dict):
-            pid, sym = _to_int(n.get("pairId")), n.get("symbol") or n.get("pairName")
-            if pid is not None and isinstance(sym, str):
-                pair_map[pid] = sym
-            bid, bname = _to_int(n.get("brokerId")), n.get("brokerName")
-            if bid is not None and isinstance(bname, str):
-                broker_map[bid] = bname
-            for v in n.values():
-                prepass(v)
-        elif isinstance(n, list):
-            for v in n:
-                prepass(v)
-    prepass(root)
-
-    def long_short(d):
-        longs, shorts = [], []
-        for k, v in d.items():
-            if isinstance(v, (list, dict)):
-                continue
-            x = _num(v)
-            if x is None:
-                continue
-            kl = k.lower()
-            if any(h in kl for h in ("long", "buy", "bull")):
-                longs.append(x)
-            elif any(h in kl for h in ("short", "sell", "bear")):
-                shorts.append(x)
-        for lv in longs:
-            for sv in shorts:
-                total = lv + sv
-                if abs(total - 1.0) < 0.02:
-                    lv, sv, total = lv * 100, sv * 100, total * 100
-                if abs(total - 100.0) <= 1.5 and 0 <= lv <= 100:
-                    return lv
-        return None
-
-    def stamp(d):
-        for k, v in d.items():
-            kl = k.lower()
-            if ("time" in kl or "date" in kl) and not isinstance(v, (list, dict)):
-                x = _num(v)
-                if x is not None:
-                    return x
-        return 0.0
-
-    best = {}
-
-    def walk(n, ctx):
-        if isinstance(n, list):
-            for x in n:
-                walk(x, ctx)
-            return
-        if not isinstance(n, dict):
-            return
-        c = dict(ctx)
-        bid = _to_int(n.get("brokerId"))
-        if bid is not None:
-            c["broker"] = bid
-        pid = _to_int(n.get("pairId"))
-        if pid is not None:
-            c["pair"] = pid
-            c.pop("sym", None)
-        sym_v = n.get("symbol") or n.get("pairName")
-        if isinstance(sym_v, str):
-            c["sym"] = sym_v
-        if c.get("broker") == broker_id:
-            long_pct = long_short(n)
-            if long_pct is not None:
-                name = c.get("sym") or pair_map.get(c.get("pair"))
-                if name:
-                    cleaned = clean_symbol_key(name)
-                    for known in FASTBULL_SYMBOLS:
-                        if clean_symbol_key(known) == cleaned:
-                            ts = stamp(n)
-                            prev = best.get(known.upper())
-                            if prev is None or ts >= prev[0]:
-                                best[known.upper()] = (ts, long_pct)
-                            break
-        for v in n.values():
-            if isinstance(v, (list, dict)):
-                walk(v, c)
-
-    walk(root, {})
-    found = {sym: {"long": round(lp, 1), "short": round(100.0 - lp, 1)} for sym, (ts, lp) in best.items()}
-    return found, broker_map.get(broker_id)
-
-def enough_symbols(d):
-    """Success = every USD pair present (all this dashboard needs) or a full set of 15+ symbols."""
-    return len(d) >= 15 or all(p in d for p in USD_PAIRS)
-
 def describe_structure(root, broker_id):
     """A few short lines describing the payload layout (two levels deep), so an unexpected format
     can be diagnosed from /health."""
@@ -325,63 +221,127 @@ def describe_structure(root, broker_id):
     lines.append("broker sample: " + (json.dumps(sample)[:220] if sample else "none found"))
     return [l[:225] for l in lines]
 
-def fetch_fastbull_client_sentiment():
+def _long_pct_from_fields(d):
+    """Long % from an object's own fields. Returns (long_pct, explicit): explicit=True when both a long and a
+    short field were present and add up to ~100 (or ~1)."""
+    longs, shorts = [], []
+    for k, v in d.items():
+        if isinstance(v, (list, dict)):
+            continue
+        x = _num(v)
+        if x is None:
+            continue
+        kl = k.lower()
+        if any(h in kl for h in ("long", "buy", "bull")):
+            longs.append(x)
+        elif any(h in kl for h in ("short", "sell", "bear")):
+            shorts.append(x)
+    for lv in longs:
+        for sv in shorts:
+            total = lv + sv
+            if abs(total - 1.0) < 0.02:
+                lv, sv, total = lv * 100, sv * 100, total * 100
+            if abs(total - 100.0) <= 1.5 and 0 <= lv <= 100:
+                return lv, True
+    if longs and not shorts and 1.0 < longs[0] <= 100:
+        return longs[0], False
+    return None, False
+
+def extract_ratio_map(root):
     """
-    Loads the FastBull speculative sentiment page (runs inside the scrape-worker process) and reads the
-    page's own data call (getSpeculativeEmotion) straight from the network traffic. It does NOT wait for
-    the page to finish rendering; the DOM text is only a late fallback.
-    Every step is logged with elapsed time so slow steps are visible in /health.
+    Generic reader for FXSSI-style payloads. Understands: {PAIR: {long, short}}, {PAIR: number},
+    {PAIR: {..., 'xm': number}} and lists of objects that name their pair. Returns ({SYMBOL: long_pct}, assumed)
+    where assumed=True means at least one value was not explicitly labelled long AND short.
     """
-    url = FASTBULL_URL
-    extracted_api_data = {}
+    out, assumed = {}, [False]
+    known = {clean_symbol_key(k): k.upper() for k in FASTBULL_SYMBOLS}
+
+    def resolve(name):
+        return known.get(clean_symbol_key(name)) if isinstance(name, str) else None
+
+    def walk(n):
+        if isinstance(n, list):
+            for x in n:
+                walk(x)
+        elif isinstance(n, dict):
+            for k, v in n.items():
+                sym = resolve(k)
+                if not sym:
+                    continue
+                if isinstance(v, dict):
+                    lp, explicit = _long_pct_from_fields(v)
+                    if lp is None:
+                        for kk, vv in v.items():
+                            x = _num(vv) if not isinstance(vv, (dict, list)) else None
+                            if x is not None and "xm" in str(kk).lower() and 0 <= x <= 100:
+                                lp, explicit = x, False
+                                break
+                    if lp is not None:
+                        out[sym] = lp
+                        assumed[0] = assumed[0] or not explicit
+                elif not isinstance(v, list):
+                    x = _num(v)
+                    if x is not None and 0 <= x <= 100:
+                        out[sym] = x
+                        assumed[0] = True
+            for k, v in n.items():
+                if isinstance(v, str):
+                    sym = resolve(v)
+                    if sym:
+                        lp, explicit = _long_pct_from_fields(n)
+                        if lp is not None:
+                            out[sym] = lp
+                            assumed[0] = assumed[0] or not explicit
+            for v in n.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+
+    walk(root)
+    # lone unlabelled numbers that are tiny look like prices / fractions, not percentages
+    if assumed[0] and out:
+        vals = sorted(out.values())
+        if vals[len(vals) // 2] < 5:
+            return {}, True
+    return out, assumed[0]
+
+def fetch_fxssi_sentiment():
+    """
+    Main data source: FXSSI current ratio for the XM broker (runs inside the --scrape-worker process).
+    Reads the page's own JSON calls first, the page text as a last resort. Every step is logged with elapsed
+    time, and an unexpected layout is described, so it can be diagnosed from /health.
+    Returns {"symbols": {SYMBOL: {"long","short"}}, "assumed": bool, "via": "api"|"dom"} or None.
+    """
     t0 = time.time()
     deadline = t0 + WORKER_DEADLINE_SEC
-    net = {"responses": 0, "failed": 0, "last_url": ""}
-    logged_api = set()
+    collected, flags, seen_urls = {}, {"assumed": False, "via": "api"}, []
+    logged_struct = {"n": 0}
 
     def wlog(msg):
         print(f"[{time.time() - t0:5.1f}s] {msg}", flush=True)
 
-    def log_chunks(label, text, size=280, max_chunks=3):
-        text = text or ""
-        for i in range(0, min(len(text), size * max_chunks), size):
-            wlog(f"{label}: {text[i:i + size]}")
-
     def handle_response(response):
-        """Reads FastBull's sentiment API payload straight from the network traffic."""
         try:
-            net["responses"] += 1
-            net["last_url"] = response.url[:150]
-            ulow = response.url.lower()
-            if not any(k in ulow for k in ("speculative", "sentiment", "emotion")):
-                return
+            req = response.request
             ctype = (response.headers.get("content-type", "") or "").lower()
-            rtype = response.request.resource_type
-            if rtype not in ("xhr", "fetch") and "json" not in ctype:
+            if req.resource_type not in ("xhr", "fetch") or "json" not in ctype or response.status != 200:
                 return
-            if response.status != 200:
-                wlog(f"API non-200: status={response.status} {response.url[:160]}")
-                return
-
             body = response.text()
-
+            if len(body) > 3000000:
+                return
             data = expand_nested_json(json.loads(body))
-            found, broker_name = extract_broker_pairs(data, BROKER_ID)
-
-            if response.url not in logged_api:
-                logged_api.add(response.url)
-                wlog(f"API request: {response.request.method} {response.url[:200]}")
-                wlog(f"API response: status={response.status} length={len(body)}")
-                wlog(f"broker {BROKER_ID} in payload: {broker_name}; symbols found: {len(found)}")
-                if not found:
-                    for line in describe_structure(data, BROKER_ID):
-                        wlog(f"API structure: {line}")
-
+            found, assumed = extract_ratio_map(data)
+            if len(seen_urls) < 6:
+                seen_urls.append(response.url[:150])
+                wlog(f"JSON call: {response.url[:170]} -> {len(found)} pairs (assumed={assumed})")
             if found:
-                extracted_api_data.update(found)
-                wlog(f"API parsed: {len(found)} symbols for broker {BROKER_ID} (total {len(extracted_api_data)})")
+                collected.update(found)
+                flags["assumed"] = flags["assumed"] or assumed
+            elif logged_struct["n"] < 2:
+                logged_struct["n"] += 1
+                for line in describe_structure(data, -999)[:7]:
+                    wlog(f"JSON structure: {line}")
         except Exception as e:
-            wlog(f"API handler error: {str(e).splitlines()[0][:120]}")
+            wlog(f"handler error: {str(e).splitlines()[0][:100]}")
 
     def route_handler(route):
         """Skip images/media/fonts and ad/analytics hosts: far less memory and load time."""
@@ -395,61 +355,56 @@ def fetch_fastbull_client_sentiment():
         except Exception:
             pass
 
+    def as_result():
+        syms = {k: {"long": round(v, 1), "short": round(100.0 - v, 1)} for k, v in collected.items()}
+        return {"symbols": syms, "assumed": flags["assumed"], "via": flags["via"]}
+
     try:
         with sync_playwright() as p:
             wlog("playwright started")
             browser = p.chromium.launch(
                 headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
-                      "--no-zygote", "--disable-extensions", "--disable-background-networking",
-                      "--mute-audio"]
-            )
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--no-zygote",
+                      "--disable-extensions", "--disable-background-networking", "--mute-audio"])
             wlog("browser launched")
             try:
                 page = browser.new_page(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                )
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
                 page.set_default_timeout(20000)
                 page.route("**/*", route_handler)
                 page.on("response", handle_response)
-                page.on("requestfailed", lambda r: net.__setitem__("failed", net["failed"] + 1))
-
                 try:
-                    # 'commit' returns as soon as the server answers; the data call is read from the network,
-                    # so there is no need to wait for the (slow) page to finish building its DOM.
-                    resp = page.goto(url, wait_until="commit", timeout=25000)
-                    wlog(f"navigation committed, main status={resp.status if resp else None}")
+                    resp = page.goto(SOURCE_URL, wait_until="domcontentloaded", timeout=25000)
+                    wlog(f"page loaded, status={resp.status if resp else None}")
                 except Exception as nav_err:
-                    wlog(f"navigation warning: {str(nav_err).splitlines()[0][:150]}")
+                    wlog(f"navigation warning: {str(nav_err).splitlines()[0][:140]}")
 
                 while time.time() < deadline:
                     page.wait_for_timeout(1000)
-
-                    if enough_symbols(extracted_api_data):
-                        wlog(f"Network intercept success: {len(extracted_api_data)} symbols from API")
-                        return dict(extracted_api_data)
-
-                    # Late fallback: parse visible page text only if the API data hasn't shown up after 25s.
-                    if time.time() - t0 > 25:
-                        texts = []
+                    if all(p_ in collected for p_ in USD_PAIRS):
+                        wlog(f"success via API: {len(collected)} pairs (orientation assumed={flags['assumed']})")
+                        return as_result()
+                    if time.time() - t0 > 15:
                         try:
-                            texts.append(page.inner_text("body", timeout=3000))
+                            text = page.inner_text("body", timeout=3000)
+                            dom = parse_sentiment_text(text)
+                            if dom:
+                                flags["via"], flags["assumed"] = "dom", True
+                                for k, v in dom.items():
+                                    collected.setdefault(k, float(v["long"]))
+                                if all(p_ in collected for p_ in USD_PAIRS):
+                                    wlog(f"success via page text: {len(collected)} pairs (orientation assumed)")
+                                    return as_result()
                         except Exception as e:
-                            if not net.get("dom_logged"):
-                                net["dom_logged"] = True
-                                wlog(f"no page body yet (logged once): {str(e).splitlines()[0][:80]}")
-                        merged = {**parse_sentiment_text("\n".join(texts)), **extracted_api_data}
-                        if enough_symbols(merged):
-                            wlog(f"DOM fallback success: {len(merged)} symbols")
-                            return merged
-
-                wlog(f"net stats: responses={net['responses']} failed_requests={net['failed']} last_response={net['last_url']} page_url={page.url[:120]}")
-                wlog(f"deadline reached with {len(extracted_api_data)} API symbols")
+                            if not flags.get("dom_logged"):
+                                flags["dom_logged"] = True
+                                wlog(f"page text not readable yet (logged once): {str(e).splitlines()[0][:80]}")
+                wlog(f"deadline reached with {len(collected)} pairs; JSON calls seen: {seen_urls}")
                 return None
             finally:
                 browser.close()
     except Exception as e:
-        wlog(f"Playwright exception: {str(e)[:300]}")
+        wlog(f"Playwright exception: {str(e)[:250]}")
         return None
 
 def record_chart_snapshot(symbols, current_session_label, current_date_str, ny_now):
@@ -504,7 +459,9 @@ def record_chart_snapshot(symbols, current_session_label, current_date_str, ny_n
                 d["USD"] /= usd_pairs
 
         stored_chart = load_db_document(chart_history_collection, "chart_state_doc")
-        points = stored_chart.get("points", {}) if stored_chart.get("session") == current_session_label else {}
+        same_chart = (stored_chart.get("session") == current_session_label and
+                      stored_chart.get("source_url") == SOURCE_URL)
+        points = stored_chart.get("points", {}) if same_chart else {}
 
         timestamp = ny_now.strftime("%H:%M:%S")
         for cur in tracked_assets:
@@ -517,13 +474,19 @@ def record_chart_snapshot(symbols, current_session_label, current_date_str, ny_n
         save_db_document(chart_history_collection, {
             "session": current_session_label,
             "session_date": current_date_str,
-            "source_url": FASTBULL_URL,
+            "source_url": SOURCE_URL,
             "points": points
         }, "chart_state_doc")
     except Exception as e:
         print(f"Chart Snapshot Error: {str(e)}")
 
+def weekend_override_on():
+    """Testing switch: set the environment variable FORCE_WEEKEND_FETCH=1 to fetch while the market is closed."""
+    return os.environ.get("FORCE_WEEKEND_FETCH", "").strip() == "1"
+
 def is_market_closed(ny_now):
+    if weekend_override_on():
+        return False
     weekday = ny_now.weekday()
     return (
         weekday == 5 or
@@ -586,13 +549,19 @@ def execute_scrape_cycle():
         current_date_str = ny_now.strftime("%Y-%m-%d")
         current_session_label, session_anchor_hour = get_current_session_details(ny_now)
 
-        symbols = run_scrape_subprocess()
+        result = run_scrape_subprocess()
+        symbols = (result or {}).get("symbols") or None
+        if result:
+            set_status(last_reading_via=result.get("via"), orientation_assumed=result.get("assumed"))
+        if symbols and not all(p in symbols for p in USD_PAIRS):
+            print("Incomplete reading (a USD pair is missing) -- discarded.")
+            symbols = None
 
         if symbols:
             save_db_document(cache_collection, {
                 "last_fetch_time": ny_now.strftime("%Y-%m-%d %H:%M:%S"),
                 "last_fetch_epoch": ny_now.timestamp(),
-                "source_url": FASTBULL_URL,
+                "source_url": SOURCE_URL,
                 "live_pairs": symbols
             }, "state_doc")
 
@@ -601,14 +570,14 @@ def execute_scrape_cycle():
                 stored_baseline.get("active_session") != current_session_label or
                 (stored_baseline.get("baseline_date") != current_date_str and current_session_label == "ASIA") or
                 not stored_baseline.get("volumes") or
-                stored_baseline.get("source_url") != FASTBULL_URL
+                stored_baseline.get("source_url") != SOURCE_URL
             )
             if session_did_change:
                 save_db_document(baseline_collection, {
                     "baseline_date": current_date_str,
                     "active_session": current_session_label,
                     "anchor_hour": session_anchor_hour,
-                    "source_url": FASTBULL_URL,
+                    "source_url": SOURCE_URL,
                     "volumes": symbols
                 }, "state_doc")
 
@@ -617,10 +586,10 @@ def execute_scrape_cycle():
 
             if (not stored_daily_baseline or
                     stored_daily_baseline.get("daily_anchor_date") != current_daily_anchor_date or
-                    stored_daily_baseline.get("source_url") != FASTBULL_URL):
+                    stored_daily_baseline.get("source_url") != SOURCE_URL):
                 save_db_document(daily_baseline_collection, {
                     "daily_anchor_date": current_daily_anchor_date,
-                    "source_url": FASTBULL_URL,
+                    "source_url": SOURCE_URL,
                     "volumes": symbols,
                     "captured_at": ny_now.strftime("%Y-%m-%d %H:%M:%S")
                 }, "daily_state_doc")
@@ -921,7 +890,7 @@ DASHBOARD_HTML = """
     <div class="container">
         <div class="header">
             <div><h1>XM Speculative Sentiment Matrix Terminal</h1><div style="font-size: 12px; color: #64748b;">Active Anchor: {{ data.baseline_set_at }}</div>
-                <div class="view-note">USD pairs only: each currency uses its own USD pair (USDCAD, USDCHF, USDJPY reversed); USD is the average of all 7.</div>
+                <div class="view-note">USD pairs only: each currency uses its own USD pair (USDCAD, USDCHF, USDJPY reversed); USD is the average of all 7. Source: FXSSI, XM broker.</div>
             </div>
             <div style="text-align: right; font-size: 12px; color: #64748b;">Sync: {{ data.api_sync_time }}<br>NY Time: {{ data.ny_time }}</div>
         </div>
@@ -1082,7 +1051,8 @@ def health():
     last_epoch = cached.get("last_fetch_epoch")
     return jsonify({
         "status": "ok",
-        "source_url": FASTBULL_URL,
+        "source_url": SOURCE_URL,
+        "weekend_override": weekend_override_on(),
         "last_fetch_time_ny": cached.get("last_fetch_time"),
         "seconds_since_last_fetch": round(time.time() - last_epoch) if last_epoch else None,
         "scheduler_alive": bool(background_engine_thread and background_engine_thread.is_alive()),
@@ -1091,7 +1061,7 @@ def health():
 
 if WORKER_MODE:
     # Child-process entry point: scrape once, emit JSON on a marker line, exit.
-    _result = fetch_fastbull_client_sentiment()
+    _result = fetch_fxssi_sentiment()
     print(RESULT_MARKER + json.dumps(_result), flush=True)
     sys.exit(0)
 
