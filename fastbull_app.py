@@ -658,6 +658,11 @@ def execute_scrape_cycle():
             symbols = None
 
         if symbols:
+            # First reading after a long gap (the weekend pause, or an outage of 36h+): start a fresh session,
+            # so reference points from before the gap never leak into the new session's shifts and charts.
+            prev_epoch = load_db_document(cache_collection).get("last_fetch_epoch")
+            after_long_gap = bool(prev_epoch) and (ny_now.timestamp() - float(prev_epoch)) >= 36 * 3600
+
             save_db_document(cache_collection, {
                 "last_fetch_time": ny_now.strftime("%Y-%m-%d %H:%M:%S"),
                 "last_fetch_epoch": ny_now.timestamp(),
@@ -670,7 +675,8 @@ def execute_scrape_cycle():
                 stored_baseline.get("active_session") != current_session_label or
                 (stored_baseline.get("baseline_date") != current_date_str and current_session_label == "ASIA") or
                 not stored_baseline.get("volumes") or
-                stored_baseline.get("source_url") != SOURCE_URL
+                stored_baseline.get("source_url") != SOURCE_URL or
+                after_long_gap
             )
             if session_did_change:
                 save_db_document(baseline_collection, {
@@ -694,6 +700,8 @@ def execute_scrape_cycle():
                     "captured_at": ny_now.strftime("%Y-%m-%d %H:%M:%S")
                 }, "daily_state_doc")
 
+            if after_long_gap:
+                save_db_document(chart_history_collection, {"session": "RESET", "points": {}}, "chart_state_doc")
             record_chart_snapshot(symbols, current_session_label, current_date_str, ny_now)
             return symbols
     except Exception as e:
