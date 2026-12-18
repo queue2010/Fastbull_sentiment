@@ -957,152 +957,6 @@ def process_sentiment_matrix():
         "baseline_set_at": f"{stored_baseline.get('active_session')} Open ({stored_baseline.get('anchor_hour')}:00 NY)" if stored_baseline.get('active_session') else "Init"
     }
 
-# --- ADAPTIVE FLOW SIGNALS (Crowd Pressure Engine) ---
-# Contrarian logic on the data already in this app. 'cpi' = crowd stretch (-100..+100): positive = crowd long. Pure function: reads the session chart series and the
-# absolute bias, stores nothing. Experimental: nothing here has been validated against price.
-FLOW_MIN_POINTS = 10        # distinct updates needed this session before a currency is scored
-FLOW_FLOOR = 55.0           # minimum crowd stretch (-100..+100) to count as stretched
-FLOW_A_MIN = 70.0           # stretch needed for an A-grade leg
-FLOW_PAIR_MIN = 45.0        # minimum pair strength to be listed
-FLOW_LEAN_MIN = 5.0         # the crowd must also lean at least this many points off 50% long
-FLOW_ASSETS = ["EUR", "GBP", "USD", "AUD", "NZD", "CAD", "CHF", "JPY", "GOLD"]
-FLOW_STANDARD_PAIRS = (
-    "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY",
-    "EURGBP", "EURAUD", "EURNZD", "EURCAD", "EURCHF", "EURJPY",
-    "GBPAUD", "GBPNZD", "GBPCAD", "GBPCHF", "GBPJPY",
-    "AUDNZD", "AUDCAD", "AUDCHF", "AUDJPY", "NZDCAD", "NZDCHF", "NZDJPY",
-    "CADCHF", "CADJPY", "CHFJPY",
-)
-
-def _flow_sign(x):
-    return 1 if x > 0 else (-1 if x < 0 else 0)
-
-def _flow_percentile(values, q):
-    if not values:
-        return 0.0
-    s = sorted(values)
-    return s[int(round(q * (len(s) - 1)))]
-
-def build_flow_signals(chart_history, absolute_bias, usd_only=False):
-    import math
-    try:
-        lean_by_asset = {str(b.get("currency", "")).upper(): float(b.get("long_pct", 50.0)) for b in (absolute_bias or [])}
-        rows = {}
-        for a in FLOW_ASSETS:
-            vals = []
-            for p in ((chart_history or {}).get(a) or []):
-                try:
-                    v = float(p.get("v"))
-                except (TypeError, ValueError, AttributeError):
-                    continue
-                if not vals or v != vals[-1]:      # one entry per real change, whatever the update cadence
-                    vals.append(v)
-            vals = vals[-120:]
-            n = len(vals)
-            row = {"key": a, "name": "Gold" if a == "GOLD" else a, "n": n, "ready": n >= FLOW_MIN_POINTS,
-                   "lean": round(lean_by_asset.get(a, 50.0), 1), "cpi": 0.0, "imp": 0.0, "acc": 0.0,
-                   "state": "WARMING", "action": "", "grade": ""}
-            if row["ready"]:
-                diffs = [vals[i] - vals[i - 1] for i in range(1, n)]
-                var = diffs[0] ** 2
-                for d in diffs[1:]:
-                    var = 0.94 * var + 0.06 * d * d              # adaptive volatility of the flow
-                sigma = math.sqrt(var) or 1e-9
-                step = sigma * math.sqrt(3.0)
-                imp = (vals[-1] - vals[-4]) / step              # impulse: last 3 changes, volatility-normalised
-                prev = (vals[-4] - vals[-7]) / step
-                acc = imp - prev                                # acceleration of the flow
-                span = min(12, n - 1)                           # stretch: how far the crowd has moved lately
-                disp = (vals[-1] - vals[-1 - span]) / (sigma * math.sqrt(span))
-                stretch = 100.0 * (0.5 * math.tanh(disp / 2.5) + 0.5 * math.tanh((row["lean"] - 50.0) / 15.0))
-                agree = _flow_sign(disp) == _flow_sign(row["lean"] - 50.0) and abs(row["lean"] - 50.0) >= FLOW_LEAN_MIN
-                row.update({"cpi": stretch, "imp": imp, "acc": acc, "agree": agree})
-            rows[a] = row
-
-        ready_ccy = [rows[a] for a in FLOW_ASSETS[:8] if rows[a]["ready"]]
-        thr = max(FLOW_FLOOR, _flow_percentile([abs(r["cpi"]) for r in ready_ccy], 0.75)) if ready_ccy else FLOW_FLOOR
-
-        for r in rows.values():
-            if not r["ready"]:
-                continue
-            c, imp, acc = r["cpi"], r["imp"], r["acc"]
-            d = _flow_sign(c)
-            if abs(c) < thr:
-                r["state"], r["action"] = "NEUTRAL", ""
-            elif not r.get("agree"):
-                r["state"], r["action"] = "MIXED", "Mixed: positioning and flow disagree"
-            elif abs(imp) < 0.5:
-                r["state"] = "FADE ZONE"
-            elif _flow_sign(imp) != d:
-                r["state"], r["action"] = "UNWINDING", "Late: the crowd is already unwinding"
-            elif acc * d > 0.15 and abs(imp) >= 1.0:
-                r["state"], r["action"] = "BUILDING", "Wait: the crowd is still piling in"
-            else:
-                r["state"] = "FADE ZONE"
-            if r["state"] == "FADE ZONE":
-                r["action"] = ("SELL bias: crowd long, flow stalling" if c > 0 else "BUY bias: crowd short, flow stalling")
-                r["grade"] = "A" if abs(c) >= max(thr, FLOW_A_MIN) else "B"
-
-        def leg_text(r):
-            crowd = "long" if r["cpi"] > 0 else "short"
-            flow = "flow stalling" if r["state"] == "FADE ZONE" else "still piling in"
-            return f"{r['name']} crowd {crowd} ({r['cpi']:+.0f}, {flow})"
-
-        pairs = []
-        for pair in FLOW_STANDARD_PAIRS:
-            base, quote = pair[:3], pair[3:]
-            if usd_only and "USD" not in (base, quote):
-                continue
-            rb, rq = rows.get(base), rows.get(quote)
-            if not rb or not rq or not rb["ready"] or not rq["ready"]:
-                continue
-            spread = rq["cpi"] - rb["cpi"]
-            if spread == 0:
-                continue
-            direction = "BUY" if spread > 0 else "SELL"
-            sup_b = (rb["cpi"] < 0) if direction == "BUY" else (rb["cpi"] > 0)
-            sup_q = (rq["cpi"] > 0) if direction == "BUY" else (rq["cpi"] < 0)
-            live = ("FADE ZONE", "BUILDING")
-            conflicting = [r for r, sup in ((rb, sup_b), (rq, sup_q)) if not sup and r["state"] in live]
-            fade = [r for r, sup in ((rb, sup_b), (rq, sup_q)) if sup and r["state"] == "FADE ZONE"]
-            build = [r for r, sup in ((rb, sup_b), (rq, sup_q)) if sup and r["state"] == "BUILDING"]
-            if conflicting or not (fade or build):
-                continue
-            strength = min(100.0, abs(spread) / 2.0)
-            if strength < FLOW_PAIR_MIN:
-                continue
-            graded = ("A" if (len(fade) == 2 or strength >= 65.0) else "B")
-            status = "WATCH" if build else ("ACTIVE" if graded == "A" else "FORMING")
-            grade = graded if not build else ""
-            pairs.append({"pair": pair, "direction": direction, "strength": round(strength), "status": status,
-                          "grade": grade, "reason": " | ".join(leg_text(r) for r in (fade + build))})
-        order = {"ACTIVE": 0, "FORMING": 1, "WATCH": 2}
-        pairs.sort(key=lambda p: (order[p["status"]], -p["strength"]))
-        pairs = pairs[:5]
-
-        active = [p for p in pairs if p["status"] == "ACTIVE"]
-        if active:
-            headline, hclass = f"{len(active)} active setup(s). Top: {active[0]['direction']} {active[0]['pair']} (grade A, strength {active[0]['strength']})", "fs-good"
-        elif any(p["status"] == "FORMING" for p in pairs):
-            f0 = [p for p in pairs if p["status"] == "FORMING"][0]
-            headline, hclass = f"Setups forming (grade B). Top: {f0['direction']} {f0['pair']} (strength {f0['strength']})", "fs-mid"
-        elif pairs:
-            headline, hclass = "Crowd still piling in: wait for the flow to stall", "fs-mid"
-        else:
-            headline, hclass = "No stretched crowd with stalling flow: stay flat", "fs-flat"
-
-        assets = sorted([r for r in rows.values() if r["ready"]], key=lambda r: -abs(r["cpi"])) + \
-                 [r for r in rows.values() if not r["ready"]]
-        for r in assets:
-            r["cpi_i"] = int(round(r["cpi"]))
-        return {"ready": len(ready_ccy) >= 5, "n_ready": len(ready_ccy), "n_total": 8, "min_points": FLOW_MIN_POINTS,
-                "threshold": round(thr), "assets": assets, "pairs": pairs, "headline": headline,
-                "headline_class": hclass, "error": None}
-    except Exception as e:
-        return {"ready": False, "n_ready": 0, "n_total": 8, "min_points": FLOW_MIN_POINTS, "threshold": 0,
-                "assets": [], "pairs": [], "headline": "", "headline_class": "fs-flat", "error": str(e)[:120]}
-
-
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html lang="en">
@@ -1138,40 +992,6 @@ DASHBOARD_HTML = """
         .chart-label { font-size: 13px; font-weight: 700; color: #e2e8f0; margin-bottom: 6px; }
         .chart-canvas-wrap { position: relative; height: 90px; }
         .view-note { font-size: 11px; color: #64748b; margin-top: 6px; max-width: 520px; }
-        .fs-sub { font-size: 12px; color: #94a3b8; margin: 4px 0 14px; max-width: 920px; line-height: 1.5; }
-        .fs-warn { font-size: 13px; color: #fbbf24; background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.25); padding: 10px 12px; border-radius: 8px; }
-        .fs-headline { font-size: 15px; font-weight: 800; padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; }
-        .fs-good { background: rgba(16, 185, 129, 0.12); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35); }
-        .fs-mid { background: rgba(245, 158, 11, 0.10); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.30); }
-        .fs-flat { background: #1f2937; color: #94a3b8; border: 1px solid #334155; }
-        .fs-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 12px; margin-bottom: 16px; }
-        .fs-card { background: #1f2937; border-radius: 8px; padding: 12px 14px; border-left: 4px solid #475569; }
-        .fs-card.fs-buy { border-left-color: #10b981; }
-        .fs-card.fs-sell { border-left-color: #ef4444; }
-        .fs-card.fs-dim { opacity: 0.65; }
-        .fs-card-top { display: flex; align-items: baseline; gap: 10px; }
-        .fs-pair { font-size: 18px; font-weight: 800; color: #f1f5f9; }
-        .fs-dir { font-size: 13px; font-weight: 800; }
-        .fs-buy .fs-dir { color: #34d399; }
-        .fs-sell .fs-dir { color: #f87171; }
-        .fs-tag { margin-left: auto; font-size: 10px; font-weight: 800; letter-spacing: 0.5px; padding: 2px 7px; border-radius: 4px; background: rgba(245, 158, 11, 0.15); color: #f59e0b; }
-        .fs-meter { height: 6px; background: #334155; border-radius: 3px; margin: 9px 0 7px; }
-        .fs-meter-fill { height: 100%; border-radius: 3px; background: #f59e0b; }
-        .fs-why { font-size: 11.5px; color: #94a3b8; line-height: 1.45; }
-        .fs-none { font-size: 13px; color: #94a3b8; padding: 6px 2px; }
-        .fs-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-        .fs-table th { text-align: left; font-size: 11px; color: #64748b; font-weight: 700; padding: 6px 8px; border-bottom: 1px solid #1f2937; }
-        .fs-table td { padding: 8px; border-bottom: 1px solid #1f2937; color: #cbd5e1; vertical-align: middle; }
-        .fs-bar { position: relative; width: 150px; height: 10px; background: #334155; border-radius: 5px; flex: none; }
-        .fs-bar-mid { position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: #64748b; }
-        .fs-bar-fill { position: absolute; top: 0; bottom: 0; border-radius: 5px; }
-        .fs-bar-fill.pos { left: 50%; background: #ef4444; }
-        .fs-bar-fill.neg { right: 50%; background: #10b981; }
-        .fs-state { font-size: 10px; font-weight: 800; padding: 2px 7px; border-radius: 4px; background: #334155; color: #cbd5e1; white-space: nowrap; }
-        .fs-state.fade-zone { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
-        .fs-state.building { background: rgba(59, 130, 246, 0.18); color: #60a5fa; }
-        .fs-state.unwinding { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
-        .fs-legend { font-size: 11px; color: #64748b; margin-top: 12px; line-height: 1.7; }
     </style>
 </head>
 <body>
@@ -1222,54 +1042,6 @@ DASHBOARD_HTML = """
                     </div>
                 </div>
             </div>
-        </div>
-
-        <!-- Adaptive Flow Signals (Crowd Pressure Engine) -->
-        <div class="panel" style="margin-top: 25px;">
-            <h2>Adaptive Flow Signals &middot; Crowd Pressure Engine</h2>
-            <div class="fs-sub">Contrarian engine. For every currency it measures how stretched the crowd is (recent move plus long %), then checks whether the crowd's flow is still building or has stalled, and pairs the most stretched crowds against each other. It re-computes on every update and its thresholds adapt to the current volatility of the flow.</div>
-            {% if flow.error %}
-            <div class="fs-warn">Signal engine unavailable: {{ flow.error }}</div>
-            {% elif not flow.ready %}
-            <div class="fs-warn">Warming up: {{ flow.n_ready }} of {{ flow.n_total }} currencies have enough readings so far (each needs {{ flow.min_points }} distinct updates in this session). Signals appear automatically.</div>
-            {% else %}
-            <div class="fs-headline {{ flow.headline_class }}">{{ flow.headline }}</div>
-            <div class="fs-cards">
-                {% for p in flow.pairs %}
-                <div class="fs-card {{ 'fs-buy' if p.direction == 'BUY' else 'fs-sell' }} {{ 'fs-dim' if p.status != 'ACTIVE' else '' }}">
-                    <div class="fs-card-top"><span class="fs-pair">{{ p.pair }}</span><span class="fs-dir">{{ p.direction }}</span><span class="fs-tag">{{ p.status }}{% if p.grade %} &middot; {{ p.grade }}{% endif %}</span></div>
-                    <div class="fs-meter"><div class="fs-meter-fill" style="width: {{ p.strength }}%;"></div></div>
-                    <div class="fs-why">Strength {{ p.strength }} &middot; {{ p.reason }}</div>
-                </div>
-                {% endfor %}
-                {% if not flow.pairs %}<div class="fs-none">No pair has a stretched crowd with stalling flow right now. Waiting is a position.</div>{% endif %}
-            </div>
-            <div style="overflow-x: auto;">
-                <table class="fs-table">
-                    <tr><th>Asset</th><th>Crowd stretch (long +)</th><th>State</th><th>Flow impulse</th><th>Long %</th><th>Read</th></tr>
-                    {% for r in flow.assets %}
-                    <tr>
-                        <td><b>{{ r.name }}</b></td>
-                        {% if r.ready %}
-                        <td><div style="display: flex; align-items: center; gap: 10px;"><div class="fs-bar"><div class="fs-bar-mid"></div><div class="fs-bar-fill {{ 'pos' if r.cpi_i > 0 else 'neg' }}" style="width: {{ (r.cpi_i|abs) / 2 }}%;"></div></div><span>{{ '%+d'|format(r.cpi_i) }}</span></div></td>
-                        <td><span class="fs-state {{ r.state|lower|replace(' ', '-') }}">{{ r.state }}{% if r.grade %} &middot; {{ r.grade }}{% endif %}</span></td>
-                        <td>{{ '%+.1f'|format(r.imp) }}</td>
-                        <td>{{ r.lean }}%</td>
-                        <td style="color: #94a3b8;">{{ r.action }}</td>
-                        {% else %}
-                        <td colspan="5" style="color: #64748b;">warming up ({{ r.n }} of {{ flow.min_points }} updates)</td>
-                        {% endif %}
-                    </tr>
-                    {% endfor %}
-                </table>
-            </div>
-            <div class="fs-legend">
-                <b>Stretch</b>: how loaded the crowd is. Red = crowd long (bearish pressure on the asset), green = crowd short (bullish). Needs at least {{ flow.threshold }} (adaptive) to count.<br>
-                <b>FADE ZONE</b>: a stretched crowd whose flow has stalled or is slowing: the setup. <b>BUILDING</b>: crowd still piling in, wait. <b>UNWINDING</b>: crowd already leaving, late. <b>MIXED</b>: positioning and flow disagree.<br>
-                A pair needs a stretched crowd on at least one leg and none stretched against the trade. <b>ACTIVE</b> = grade A, <b>FORMING</b> = grade B, <b>WATCH</b> = still building.<br>
-                Experimental: this logic has not been validated against price. Forward-test it on a demo account and manage risk.
-            </div>
-            {% endif %}
         </div>
 
         <div class="panel" style="margin-top: 25px;">
@@ -1363,9 +1135,7 @@ def index():
     try:
         chart_doc = load_db_document(chart_history_collection, "chart_state_doc")
         chart_data = chart_doc.get("points", {})
-        matrix = process_sentiment_matrix()
-        flow = build_flow_signals(chart_data, matrix.get("absolute_bias", []), True)
-        return render_template_string(DASHBOARD_HTML, data=matrix, chart_history=chart_data, flow=flow)
+        return render_template_string(DASHBOARD_HTML, data=process_sentiment_matrix(), chart_history=chart_data)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
